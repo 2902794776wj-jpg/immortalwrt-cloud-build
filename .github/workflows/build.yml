@@ -1,1 +1,249 @@
+# 云编译 ImmortalWrt 官方源码（immortalwrt/immortalwrt）
+#
+# 用法：把本目录推送到你自己的 GitHub 仓库（无需 fork immortalwrt），
+# 在 Actions 页手动运行本 workflow，选择分支和配置文件。
+#
+# 目录约定：
+#   configs/<name>.config  种子配置（只写 TARGET/DEVICE/PACKAGE 等几行）
+#                          或完整 .config，均会经过 make defconfig 补全
+#   files/                 （可选）原样复制到源码树 files/，用于 uci-defaults 等
+#   diy.sh                 （可选）在源码根目录以 bash 执行的构建前脚本
 
+name: Build ImmortalWrt (Official)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ImmortalWrt 源码分支'
+        type: choice
+        default: openwrt-24.10
+        options:
+          - openwrt-24.10
+          - openwrt-25.12
+          - openwrt-23.05
+          - master
+      config:
+        description: '本仓库中的配置文件路径（种子配置或完整 .config）'
+        default: configs/x86-64.config
+        type: string
+      packages:
+        description: '额外软件包（空格/逗号分隔，如 luci-app-samba4 luci-app-ddns）'
+        default: ''
+        type: string
+  push:
+    paths:
+      - 'configs/**'
+      - 'files/**'
+      - 'diy.sh'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: immortalwrt-${{ inputs.branch || 'openwrt-24.10' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SRC_REPO: immortalwrt/immortalwrt
+  SRC_BRANCH: ${{ inputs.branch || 'openwrt-24.10' }}
+  CONFIG_FILE: ${{ inputs.config || 'configs/x86-64.config' }}
+  EXTRA_PACKAGES: ${{ inputs.packages || '' }}
+
+jobs:
+  build:
+    name: ${{ inputs.branch || 'openwrt-24.10' }} / ${{ inputs.config || 'configs/x86-64.config' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -yqq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            dos2unix ecj fastjar file flex gawk gcc-multilib g++-multilib genisoimage \
+            gettext git gperf haveged help2man intltool jq lib32gcc-s1 \
+            libbpf-dev libc6-dev-i386 libclang-dev libdw-dev libelf-dev \
+            libglib2.0-dev libgmp3-dev libgnutls28-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm lrzsz msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-cryptography python3-dev \
+            python3-docutils python3-packaging python3-pip python3-ply \
+            python3-pyelftools python3-setuptools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip upx-ucl vim \
+            wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get clean
+
+      - name: Clone source
+        run: |
+          git clone --depth=1 --single-branch --branch "${SRC_BRANCH}" \
+            "https://github.com/${SRC_REPO}.git" wrt
+          cd wrt
+          echo "SRC_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          DF=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)
+          echo "BUILD_DATE=$DF" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=immortalwrt-${SRC_BRANCH}-${DF}" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wrt/dl
+            wrt/.ccache
+            wrt/staging_dir/host*
+            wrt/staging_dir/tool*
+          key: wrt-${{ env.SRC_BRANCH }}-${{ env.SRC_COMMIT }}
+          restore-keys: |
+            wrt-${{ env.SRC_BRANCH }}-
+
+      - name: Prepare restored build cache
+        if: steps.cache-restore.outputs.cache-matched-key != ''
+        run: |
+          # 缓存命中的 staging_dir 需要刷新 stamp 时间并写 tmp/.build，make 才会认作有效
+          find ./wrt/staging_dir -type d -name stamp -not -path '*target*' 2>/dev/null |
+            while read -r DIR; do find "$DIR" -type f -exec touch {} +; done
+          mkdir -p ./wrt/tmp && echo 1 > ./wrt/tmp/.build
+          echo "restored build cache: ${{ steps.cache-restore.outputs.cache-matched-key }}"
+
+      - name: Update and install feeds
+        run: |
+          cd wrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare config
+        run: |
+          set -e
+          cd wrt
+          mkdir -p "$GITHUB_WORKSPACE/upload"
+
+          test -f "$GITHUB_WORKSPACE/${CONFIG_FILE}" || { echo "config not found: ${CONFIG_FILE}"; exit 1; }
+          cp "$GITHUB_WORKSPACE/${CONFIG_FILE}" .config
+
+          # 额外软件包：裸包名自动补 CONFIG_PACKAGE_ 前缀和 =y
+          if [ -n "${EXTRA_PACKAGES}" ]; then
+            printf '%s\n' "${EXTRA_PACKAGES}" | tr ',;\n' '   ' | tr -s ' ' '\n' | while IFS= read -r PKG; do
+              [ -z "${PKG}" ] && continue
+              case "${PKG}" in
+                CONFIG_*) echo "${PKG}" >> .config ;;
+                *)        echo "CONFIG_PACKAGE_${PKG}=y" >> .config ;;
+              esac
+            done
+          fi
+
+          # ccache 加速重复构建（.ccache 由缓存步骤持久化）
+          grep -q '^CONFIG_CCACHE' .config || echo 'CONFIG_CCACHE=y' >> .config
+
+          # 可选自定义文件与构建前脚本
+          if [ -d "$GITHUB_WORKSPACE/files" ]; then
+            mkdir -p files && cp -a "$GITHUB_WORKSPACE/files/." files/
+          fi
+          if [ -f "$GITHUB_WORKSPACE/diy.sh" ]; then
+            bash "$GITHUB_WORKSPACE/diy.sh"
+          fi
+
+          make defconfig -j"$(nproc)"
+
+          # 校验目标确实被 Kconfig 接受（避免选错设备后编出空配置）
+          grep -q '^CONFIG_TARGET_.*=y' .config || { echo 'no CONFIG_TARGET_* selected after defconfig'; exit 1; }
+          echo '--- target/device symbols ---'
+          grep -E '^CONFIG_TARGET_.*(=y|_DEVICE_.*=y)' .config || true
+
+          cp .config "$GITHUB_WORKSPACE/upload/config-${SRC_BRANCH}-${BUILD_DATE}.config"
+
+      - name: Download packages
+        run: |
+          cd wrt
+          make download -j"$(nproc)" || make -j1 download
+
+      - name: Compile firmware
+        run: |
+          cd wrt
+          set -o pipefail
+          if ! make -j"$(nproc)" V=s > "$GITHUB_WORKSPACE/build.log" 2>&1; then
+            echo "::warning::parallel build failed, retrying single-threaded (V=s)"
+            make -j1 V=s > "$GITHUB_WORKSPACE/build-serial.log" 2>&1 || {
+              echo '::group::tail of build-serial.log'
+              tail -n 200 "$GITHUB_WORKSPACE/build-serial.log"
+              echo '::endgroup::'
+              exit 1
+            }
+          fi
+
+      - name: Collect firmware
+        run: |
+          set -e
+          cd wrt
+          ls -lh bin/targets || true
+          find bin/targets -type f \( \
+              -name '*.bin' -o -name '*.img' -o -name '*.img.gz' \
+              -o -name '*.tar.gz' -o -name '*.itb' -o -name '*.ubi' \
+              -o -name '*.trx' -o -name '*.manifest' -o -name '*.buildinfo' \
+              -o -name 'sha256sums' \) -exec cp -f {} "$GITHUB_WORKSPACE/upload/" \;
+          cd "$GITHUB_WORKSPACE/upload"
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Save build cache
+        if: success() && steps.cache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: wrt-${{ env.SRC_BRANCH }}-${{ env.SRC_COMMIT }}
+          path: |
+            wrt/dl
+            wrt/.ccache
+            wrt/staging_dir/host*
+            wrt/staging_dir/tool*
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ env.SRC_BRANCH }}-${{ env.BUILD_DATE }}
+          path: upload/
+          retention-days: 14
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ env.SRC_BRANCH }}-${{ env.BUILD_DATE || github.run_id }}
+          path: |
+            build.log
+            build-serial.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Publish Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ImmortalWrt ${{ env.SRC_BRANCH }} ${{ env.BUILD_DATE }}
+          body: |
+            ImmortalWrt 官方源码云编译
+
+            - 源码：https://github.com/${{ env.SRC_REPO }}（分支 `${{ env.SRC_BRANCH }}`，提交 `${{ env.SRC_COMMIT }}`）
+            - 配置：`${{ env.CONFIG_FILE }}`（见 Release 附件 `config-*.config`）
+            - 编译时间：${{ env.BUILD_DATE }}（Asia/Shanghai）
+            - 默认登录：http://192.168.1.1 ，用户 root，初始无密码
+
+            固件对应设备见附件文件名；刷机前请核对设备型号与闪存布局。
+          files: upload/*
+          draft: false
+          prerelease: false
