@@ -1,0 +1,22 @@
+#!/bin/sh
+# /sbin/tempinfo —— 供 LuCI 概览页 “Temperature” 行调用（luci.getTempInfo -> /sbin/tempinfo）
+# 官方 autocore 只对 ipq/mediatek/qualcommax 安装 tempinfo，x86 默认没有，所以自备一个。
+# 依赖：autocore（默认已选）带入的 lm-sensors，以及 x86/64 内核内置的 coretemp / k10temp。
+
+TEMP=""
+
+if grep -q GenuineIntel /proc/cpuinfo 2>/dev/null; then
+	TEMP="$(sensors "coretemp-*" 2>/dev/null | grep -E "(Package id |Core )" | grep -Eo '\+[0-9.]+°C' | head -n1 | tr -d '+')"
+elif grep -q AuthenticAMD /proc/cpuinfo 2>/dev/null; then
+	TEMP="$(sensors "k10temp-*" 2>/dev/null | awk '/Tctl|Tdie/ {print $2; exit}' | tr -d '+')"
+fi
+
+if [ -z "$TEMP" ] && [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+	TEMP="$(awk '{printf "%.1f°C", $1 / 1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+fi
+
+if [ -n "$TEMP" ]; then
+	echo -n "CPU: $TEMP"
+else
+	echo -n "No temperature info"
+fi
