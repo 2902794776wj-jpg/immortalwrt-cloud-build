@@ -1,7 +1,8 @@
 #!/bin/sh
 # /sbin/tempinfo —— 供 LuCI 概览页 “Temperature” 行调用（luci.getTempInfo -> /sbin/tempinfo）
 # 官方 autocore 只对 ipq/mediatek/qualcommax 安装 tempinfo，x86 默认没有，所以自备一个。
-# 依赖：autocore（默认已选）带入的 lm-sensors，以及 x86/64 内核内置的 coretemp / k10temp。
+# 依赖：config 里的 CONFIG_PACKAGE_autocore=y（x86 上自动带入 lm-sensors、ethtool），以及 x86/64 内核内置的 coretemp / k10temp。
+# 读不到 sensors 时回退到 ACPI thermal_zone0（仅 28°C 这类主板/SoC 区温，精度低于 coretemp）。
 
 TEMP=""
 
