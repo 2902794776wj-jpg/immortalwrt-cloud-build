@@ -31,12 +31,6 @@ on:
         description: '额外软件包（空格/逗号分隔，如 luci-app-samba4 luci-app-ddns）'
         default: ''
         type: string
-  push:
-    paths:
-      - 'configs/**'
-      - 'files/**'
-      - 'diy.sh'
-      - '.github/workflows/build.yml'
 
 permissions:
   contents: write
